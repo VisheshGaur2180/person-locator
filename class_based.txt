@@ -1,0 +1,123 @@
+import warnings
+warnings.filterwarnings("ignore", category=UserWarning, module="face_recognition_models")
+
+import cv2
+import numpy as np
+import face_recognition
+import os
+
+class FaceGroupMatcher:
+    def __init__(self, yolo_dir='yolo', input_dir='input', output_dir='output',
+                 min_person_height=120, face_size_ratio=0.22):
+        self.yolo_dir = yolo_dir
+        self.input_dir = input_dir
+        self.output_dir = output_dir
+        self.min_person_height = min_person_height
+        self.face_size_ratio = face_size_ratio
+        self.net, self.output_layers, self.classes = self._load_yolo()
+        os.makedirs(self.output_dir, exist_ok=True)
+
+    def _load_yolo(self):
+        net = cv2.dnn.readNetFromDarknet(
+            os.path.join(self.yolo_dir, 'yolov3.cfg'),
+            os.path.join(self.yolo_dir, 'yolov3.weights')
+        )
+        layer_names = net.getLayerNames()
+        output_layers = [layer_names[i - 1] for i in net.getUnconnectedOutLayers().flatten()]
+        with open(os.path.join(self.yolo_dir, 'coco.names')) as f:
+            classes = [line.strip() for line in f.readlines()]
+        return net, output_layers, classes
+
+    def load_image(self, filename):
+        path = os.path.join(self.input_dir, filename)
+        if not os.path.exists(path):
+            raise FileNotFoundError(f"Image {filename} not found in {self.input_dir}")
+        img = cv2.imread(path)
+        if img is None:
+            raise Exception(f"Image {filename} could not be loaded.")
+        return img
+
+    def encode_query_face(self, query_filename):
+        query_img_path = os.path.join(self.input_dir, query_filename)
+        query_img = face_recognition.load_image_file(query_img_path)
+        query_encodings = face_recognition.face_encodings(query_img)
+        if not query_encodings:
+            raise Exception("No face found in query image.")
+        return query_encodings[0]
+
+    def detect_people(self, group_img):
+        height, width = group_img.shape[:2]
+        blob = cv2.dnn.blobFromImage(group_img, 1/255.0, (416, 416), swapRB=True, crop=False)
+        self.net.setInput(blob)
+        layer_outputs = self.net.forward(self.output_layers)
+        boxes = []
+        confidences = []
+        for output in layer_outputs:
+            for detection in output:
+                scores = detection[5:]
+                class_id = np.argmax(scores)
+                confidence = scores[class_id]
+                if self.classes[class_id] == 'person' and confidence > 0.5:
+                    box = detection[0:4] * np.array([width, height, width, height])
+                    (centerX, centerY, w, h) = box.astype('int')
+                    x = int(centerX - w / 2)
+                    y = int(centerY - h / 2)
+                    if h < self.min_person_height:
+                        continue
+                    boxes.append([x, y, int(w), int(h)])
+                    confidences.append(float(confidence))
+        indices = cv2.dnn.NMSBoxes(boxes, confidences, 0.5, 0.3)
+        return boxes, indices
+
+    def extract_faces(self, group_img, boxes, indices):
+        person_faces = []
+        person_coords = []
+        height, width = group_img.shape[:2]
+        for i in indices.flatten():
+            x, y, w, h = boxes[i]
+            person_img = group_img[max(0, y):y+h, max(0, x):x+w]
+            person_img_rgb = cv2.cvtColor(person_img, cv2.COLOR_BGR2RGB)
+            face_locations = face_recognition.face_locations(person_img_rgb)
+            if face_locations:
+                face_encoding = face_recognition.face_encodings(person_img_rgb, face_locations)[0]
+                person_faces.append(face_encoding)
+                person_coords.append((x, y, w, h))
+        return person_faces, person_coords
+
+    def match_and_annotate(self, group_img, person_faces, person_coords, query_encoding):
+        matches = face_recognition.compare_faces(person_faces, query_encoding)
+        distances = face_recognition.face_distance(person_faces, query_encoding)
+        best_match_index = np.argmin(distances)
+        if not matches[best_match_index]:
+            raise Exception("Person not found in group photo.")
+        sorted_indices = np.argsort([coord[0] for coord in person_coords])
+        position_left = np.where(sorted_indices == best_match_index)[0][0] + 1
+        position_right = len(person_coords) - position_left + 1
+        x, y, w, h = person_coords[best_match_index]
+        cv2.rectangle(group_img, (x, y), (x + w, y + h), (0, 255, 0), 2)
+        label = f"{position_left} from left, {position_right} from right"
+        cv2.putText(group_img, label, (x, y - 10),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 255, 0), 2)
+        return group_img, position_left, position_right
+
+    def process(self, query_filename, group_filename):
+        group_img = self.load_image(group_filename)
+        query_encoding = self.encode_query_face(query_filename)
+        boxes, indices = self.detect_people(group_img)
+        if len(indices) == 0:
+            raise Exception("No people detected in the group photo.")
+        person_faces, person_coords = self.extract_faces(group_img, boxes, indices)
+        if not person_faces:
+            raise Exception("No faces detected in the detected people regions of the group photo.")
+        annotated_img, left, right = self.match_and_annotate(
+            group_img, person_faces, person_coords, query_encoding
+        )
+        output_path = os.path.join(self.output_dir, 'result.jpg')
+        cv2.imwrite(output_path, annotated_img)
+        print(f"Person found: {left} from left, {right} from right.")
+        print(f"Annotated image saved to {output_path}")
+
+# Usage
+if __name__ == "__main__":
+    matcher = FaceGroupMatcher()
+    matcher.process('query.jpg', 'group9.jpg')
